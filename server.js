@@ -121,16 +121,31 @@ app.get('/solicitudes', auth(), wrap(async (req, res) => {
   res.json(rows);
 }));
 
-// Proveedor: aceptar o rechazar una solicitud recibida en uno de sus equipos.
+// Proveedor: aceptar o rechazar una solicitud. Al aceptar, el equipo pasa a "rentada".
 app.patch('/solicitudes/:id/estado', auth('proveedor'), wrap(async (req, res) => {
   const { estado } = req.body;
   if (!['aceptada', 'rechazada'].includes(estado)) return res.status(400).json({ error: 'Estado inválido' });
-  const r = await pool.query(
-    `UPDATE solicitudes s SET estado = $1 FROM maquinaria m
-     WHERE s.id = $2 AND s.maquina_id = m.id AND m.proveedor_id = $3`,
-    [estado, req.params.id, req.user.id]);
-  if (!r.rowCount) return res.status(404).json({ error: 'Solicitud no encontrada' });
-  res.json({ ok: true });
+  const db = await pool.connect();
+  try {
+    await db.query('BEGIN');
+    const r = await db.query(
+      `UPDATE solicitudes s SET estado = $1 FROM maquinaria m
+       WHERE s.id = $2 AND s.maquina_id = m.id AND m.proveedor_id = $3
+       RETURNING s.maquina_id`, [estado, req.params.id, req.user.id]);
+    if (!r.rowCount) {
+      await db.query('ROLLBACK');
+      return res.status(404).json({ error: 'Solicitud no encontrada' });
+    }
+    if (estado === 'aceptada')
+      await db.query("UPDATE maquinaria SET estado = 'rentada' WHERE id = $1", [r.rows[0].maquina_id]);
+    await db.query('COMMIT');
+    res.json({ ok: true });
+  } catch (e) {
+    await db.query('ROLLBACK');
+    throw e;
+  } finally {
+    db.release();
+  }
 }));
 
 app.use((err, _req, res, _next) => {
