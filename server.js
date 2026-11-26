@@ -67,22 +67,64 @@ app.post('/auth/login', wrap(async (req, res) => {
 
 // ---------- Maquinaria ----------
 const SEL = `SELECT m.id, m.proveedor_id, m.nombre, m.categoria, m.ciudad, m.precio_dia,
-  m.descripcion, m.specs, m.estado, COALESCE(NULLIF(u.empresa, ''), u.nombre) AS proveedor
+  m.descripcion, m.specs, m.estado, m.destacado, (m.foto IS NOT NULL) AS tiene_foto, m.foto_v, COALESCE(NULLIF(u.empresa, ''), u.nombre) AS proveedor
   FROM maquinaria m JOIN usuarios u ON u.id = m.proveedor_id`;
 
 app.get('/maquinaria', wrap(async (_req, res) => {
-  res.json((await pool.query(`${SEL} ORDER BY m.id DESC`)).rows);
+  res.json((await pool.query(`${SEL} ORDER BY m.destacado DESC, m.id DESC`)).rows);
 }));
 
 app.post('/maquinaria', auth('proveedor'), wrap(async (req, res) => {
-  const { nombre, categoria, ciudad, precio_dia, descripcion = '', specs = {}, estado = 'disponible' } = req.body;
+  const { nombre, categoria, ciudad, precio_dia, descripcion = '', specs = {}, estado = 'disponible', destacado = false } = req.body;
   if (!nombre || !categoria || !ciudad || !(Number(precio_dia) > 0) || !ESTADOS.includes(estado))
     return res.status(400).json({ error: 'Datos del equipo incompletos o inválidos' });
   const ins = await pool.query(
-    'INSERT INTO maquinaria (proveedor_id, nombre, categoria, ciudad, precio_dia, descripcion, specs, estado) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id',
-    [req.user.id, nombre.trim(), categoria, ciudad.trim(), Number(precio_dia), descripcion, specs, estado]);
+    'INSERT INTO maquinaria (proveedor_id, nombre, categoria, ciudad, precio_dia, descripcion, specs, estado, destacado) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id',
+    [req.user.id, nombre.trim(), categoria, ciudad.trim(), Number(precio_dia), descripcion, specs, estado, !!destacado]);
   const { rows } = await pool.query(`${SEL} WHERE m.id = $1`, [ins.rows[0].id]);
   res.status(201).json(rows[0]);
+}));
+
+// Editar un equipo propio (incluye destacar).
+app.put('/maquinaria/:id', auth('proveedor'), wrap(async (req, res) => {
+  const { nombre, categoria, ciudad, precio_dia, descripcion = '', specs = {}, estado, destacado = false } = req.body;
+  if (!nombre || !categoria || !ciudad || !(Number(precio_dia) > 0) || !ESTADOS.includes(estado))
+    return res.status(400).json({ error: 'Datos del equipo incompletos o inválidos' });
+  const r = await pool.query(
+    `UPDATE maquinaria SET nombre=$1, categoria=$2, ciudad=$3, precio_dia=$4, descripcion=$5,
+       specs=$6, estado=$7, destacado=$8 WHERE id=$9 AND proveedor_id=$10`,
+    [nombre.trim(), categoria, ciudad.trim(), Number(precio_dia), descripcion, specs, estado, !!destacado, req.params.id, req.user.id]);
+  if (!r.rowCount) return res.status(404).json({ error: 'Equipo no encontrado' });
+  res.json({ ok: true });
+}));
+
+// Eliminar un equipo propio (sus solicitudes se borran en cascada).
+app.delete('/maquinaria/:id', auth('proveedor'), wrap(async (req, res) => {
+  const r = await pool.query('DELETE FROM maquinaria WHERE id = $1 AND proveedor_id = $2', [req.params.id, req.user.id]);
+  if (!r.rowCount) return res.status(404).json({ error: 'Equipo no encontrado' });
+  res.json({ ok: true });
+}));
+
+// Foto del equipo: se guarda en PostgreSQL (BYTEA). Se envía la imagen cruda (JPG/PNG/WEBP).
+app.put('/maquinaria/:id/foto', auth('proveedor'), express.raw({ type: 'image/*', limit: '4mb' }), wrap(async (req, res) => {
+  const b = req.body;
+  if (!Buffer.isBuffer(b) || b.length < 12) return res.status(400).json({ error: 'Imagen inválida' });
+  const tipo = b[0] === 0xff && b[1] === 0xd8 ? 'image/jpeg'
+    : b.subarray(1, 4).toString() === 'PNG' ? 'image/png'
+    : b.subarray(8, 12).toString() === 'WEBP' ? 'image/webp' : null;
+  if (!tipo) return res.status(415).json({ error: 'Formato no soportado (usa JPG, PNG o WEBP)' });
+  const r = await pool.query(
+    'UPDATE maquinaria SET foto = $1, foto_tipo = $2, foto_v = foto_v + 1 WHERE id = $3 AND proveedor_id = $4',
+    [b, tipo, req.params.id, req.user.id]);
+  if (!r.rowCount) return res.status(404).json({ error: 'Equipo no encontrado' });
+  res.json({ ok: true });
+}));
+
+// Pública: se usa directo en <img src> o Image.network. La URL lleva ?v= para refrescar la caché.
+app.get('/maquinaria/:id/foto', wrap(async (req, res) => {
+  const { rows } = await pool.query('SELECT foto, foto_tipo FROM maquinaria WHERE id = $1', [req.params.id]);
+  if (!rows[0] || !rows[0].foto) return res.status(404).json({ error: 'Sin foto' });
+  res.set({ 'Content-Type': rows[0].foto_tipo, 'Cache-Control': 'public, max-age=31536000, immutable' }).send(rows[0].foto);
 }));
 
 app.patch('/maquinaria/:id/estado', auth('proveedor'), wrap(async (req, res) => {
@@ -149,6 +191,8 @@ app.patch('/solicitudes/:id/estado', auth('proveedor'), wrap(async (req, res) =>
 }));
 
 app.use((err, _req, res, _next) => {
+  if (err.status === 413) return res.status(413).json({ error: 'La imagen es demasiado grande (máx. 4 MB)' });
+  if (err.status === 400) return res.status(400).json({ error: 'Petición inválida' });
   console.error(err);
   res.status(500).json({ error: 'Error del servidor' });
 });
