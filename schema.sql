@@ -35,3 +35,8 @@ CREATE TABLE IF NOT EXISTS solicitudes (
 
 CREATE INDEX IF NOT EXISTS idx_maquinaria_proveedor ON maquinaria(proveedor_id);
 CREATE INDEX IF NOT EXISTS idx_solicitudes_cliente ON solicitudes(cliente_id);
+
+ALTER TABLE maquinaria ADD COLUMN IF NOT EXISTS destacado BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE maquinaria ADD COLUMN IF NOT EXISTS foto BYTEA;
+ALTER TABLE maquinaria ADD COLUMN IF NOT EXISTS foto_tipo TEXT;
+ALTER TABLE maquinaria ADD COLUMN IF NOT EXISTS foto_v INT NOT NULL DEFAULT 0;
